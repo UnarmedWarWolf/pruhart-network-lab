@@ -511,6 +511,7 @@ SHOW_CHECKS = [
     ("HQ-EDGE", "show ip ospf neighbor", r"1\.1\.1\.2.*Full", "OSPF adjacency with HQ-CORE"),
     ("HQ-EDGE", "show ip route ospf", r"10\.10\.0\.0/16", "Clinic A summarized to one /16"),
     ("HQ-EDGE", "show ip route ospf", r"10\.20\.0\.0/16", "Clinic B summarized to one /16"),
+    ("HQ-EDGE", "ping 192.168.2.5 count 2", r"bytes from 192\.168\.2\.5", "IDS sensor answers on the monitoring segment"),
 ]
 
 
