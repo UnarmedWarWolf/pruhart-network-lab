@@ -40,7 +40,7 @@ copy of all traffic between the WAN edge and the inside network.
    - Leave **IPS mode** off. The sensor is on a tap, so it detects and alerts.
    - Set **Interfaces** to **LAN** and **Pattern matcher** to **Hyperscan** (if offered).
    - Click **Apply**.
-4. On the **Download** tab, enable the ET open and Abuse.ch rule sets, then click **Download & Update Rules**. The lab has no internet access, so if the download fails, note it. The sensor runs with whatever rules are present.
+4. On the **Download** tab, enable the ET open and Abuse.ch rule sets, then click **Download & Update Rules**. The rules download over the OPNsense WAN, which is connected to the IDS-NAT cloud.
 5. **Alerts** lists detections. To generate test traffic, ping or scan across the tunnel, for example from CLA-PC to 192.168.20.10.
 
 ## 3. Verify
