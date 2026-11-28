@@ -490,6 +490,86 @@ def push_opnsense(host, port, name, ip, bits, boot_timeout):
     return False
 
 
+# (host, target, should_reply, what it proves)
+PING_CHECKS = [
+    ("CLA-PC", "192.168.20.10", True, "Clinic A reaches the HQ EHR server through the IPsec tunnel"),
+    ("CLB-PC", "192.168.20.10", True, "Clinic B reaches the HQ EHR server through the IPsec tunnel"),
+    ("CLA-PC", "10.20.10.10", True, "Clinic A reaches Clinic B through the HQ hub"),
+    ("CLA-PC", "100.100.100.100", True, "Clinic A local internet breakout with NAT"),
+    ("STAFF-PC", "192.168.20.10", True, "HQ staff reach the EHR server (inter-VLAN routing)"),
+    ("GUEST-PC", "100.100.100.100", True, "Guest Wi-Fi gets internet"),
+    ("GUEST-PC", "192.168.20.10", False, "Guest Wi-Fi is blocked from internal servers"),
+    ("IOT-DEV", "192.168.20.10", True, "IoT may reach the EHR server"),
+    ("IOT-DEV", "192.168.10.10", False, "IoT is blocked from staff workstations"),
+    ("DMZ-PORTAL", "192.168.10.10", False, "DMZ cannot open sessions into the inside network"),
+    ("STAFF-PC", "192.168.2.5", True, "HQ reaches the IDS sensor"),
+]
+SHOW_CHECKS = [
+    ("HQ-EDGE", "show vpn ipsec sa", r"CLA.*up|up.*CLA", "IPsec SA to Clinic A is up"),
+    ("HQ-EDGE", "show vpn ipsec sa", r"CLB.*up|up.*CLB", "IPsec SA to Clinic B is up"),
+    ("HQ-EDGE", "show ip ospf neighbor", r"2\.2\.2\.2.*Full", "OSPF adjacency with Clinic A"),
+    ("HQ-EDGE", "show ip ospf neighbor", r"3\.3\.3\.3.*Full", "OSPF adjacency with Clinic B"),
+    ("HQ-EDGE", "show ip ospf neighbor", r"1\.1\.1\.2.*Full", "OSPF adjacency with HQ-CORE"),
+    ("HQ-EDGE", "show ip route ospf", r"10\.10\.0\.0/16", "Clinic A summarized to one /16"),
+    ("HQ-EDGE", "show ip route ospf", r"10\.20\.0\.0/16", "Clinic B summarized to one /16"),
+]
+
+
+def vpcs_ping(host, port, name, target):
+    con = Console(host, port, name)
+    con.sock.sendall(b"\r")
+    if not con.wait_for(r"[\w\-]+>\s*$", 15, poke=b"\r"):
+        con.close(); return None
+    con.buf = b""
+    con.send(f"ping {target} -c 3")
+    con.wait_for(r"[\w\-]+>\s*$", 30)
+    out = con.buf.decode(errors="replace")
+    con.close()
+    return bool(re.search(r"bytes from", out))
+
+
+def vyos_show(host, port, name, commands):
+    con = Console(host, port, name)
+    if not vyos_login(con, 60):
+        con.close(); return {}
+    vyos_command(con, "set terminal length 0", 10)
+    outputs = {}
+    for c in commands:
+        outputs[c] = vyos_command(con, c, 30)
+    con.close()
+    return outputs
+
+
+def run_verify(console_of):
+    print("\nVerification")
+    results = []
+    by_router = {}
+    for router, cmd, rx, what in SHOW_CHECKS:
+        by_router.setdefault(router, []).append(cmd)
+    outputs = {}
+    for router, cmds in by_router.items():
+        try:
+            outputs[router] = vyos_show(*console_of(router), router, sorted(set(cmds)))
+        except OSError as e:
+            print(f"  {router}: console error {e}")
+            outputs[router] = {}
+    for router, cmd, rx, what in SHOW_CHECKS:
+        ok = bool(re.search(rx, outputs.get(router, {}).get(cmd, ""), re.I))
+        results.append(ok)
+        print(f"  {'PASS' if ok else 'FAIL'}  {what:<58} ({router}: {cmd})")
+    for src, dst, expect, what in PING_CHECKS:
+        try:
+            got = vpcs_ping(*console_of(src), src, dst)
+        except OSError:
+            got = None
+        ok = got is not None and got == expect
+        results.append(ok)
+        verdict = "replies" if got else ("no reply" if got is False else "console error")
+        print(f"  {'PASS' if ok else 'FAIL'}  {what:<58} ({src} -> {dst}: {verdict})")
+    print(f"\n{sum(results)}/{len(results)} checks passed")
+    return all(results)
+
+
 def load_vyos_lines(name):
     path = CONFIGS / f"{name}.vyos"
     if not path.exists():
@@ -512,6 +592,7 @@ def main():
     p.add_argument("--push-configs", action="store_true")
     p.add_argument("--probe", action="store_true", help="print 'show version' from ISP and exit")
     p.add_argument("--only", help="comma-separated node names to configure")
+    p.add_argument("--verify", action="store_true", help="run the verification checks and print PASS/FAIL")
     p.add_argument("--boot-timeout", type=int, default=600)
     a = p.parse_args()
 
@@ -636,6 +717,9 @@ def main():
 
     if a.probe:
         probe_vyos(*console_of("ISP"), "ISP", a.boot_timeout)
+        return
+    if a.verify:
+        run_verify(console_of)
         return
     if not a.push_configs:
         print("Nodes started.")
