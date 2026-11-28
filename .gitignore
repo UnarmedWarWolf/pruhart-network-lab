@@ -1,0 +1,17 @@
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+
+# GNS3 working files (commit only the exported .gns3project)
+*.gns3.backup
+gns3/**/project-files/
+
+# AI assistant files - keep the repository authored by the student only
+.claude/
+CLAUDE.md

@@ -1,0 +1,22 @@
+# VPCS end hosts - type these in each VPCS console, then "save"
+# Format: ip <address>/<mask> <gateway>
+
+# ---------------- HQ ----------------
+STAFF-PC       ip 192.168.10.10/24 192.168.10.1     # VLAN 10, HQ-ACC1 Gi0/1
+EHR-SRV        ip 192.168.20.10/24 192.168.20.1     # VLAN 20, HQ-CORE Gi0/2 (unchanged EHR address)
+IOT-DEV        ip 192.168.30.10/24 192.168.30.1     # VLAN 30, HQ-ACC1 Gi0/2
+GUEST-PC       ip 192.168.40.10/24 192.168.40.1     # VLAN 40, HQ-ACC1 Gi0/3
+AI-COLLECTOR   ip 192.168.100.10/24 192.168.100.1   # VLAN 100, HQ-CORE Gi0/3 (NetFlow/syslog/SNMP target)
+DMZ-PORTAL     ip 192.168.3.10/24 192.168.3.1       # DMZ, HQ-EDGE Gi0/2
+
+# ---------------- Clinic A (renumbered from 192.168.10/20/30.x) ----------------
+CLA-PC         ip 10.10.10.10/24 10.10.10.1         # VLAN 10, CLA-SW Gi0/1 (was 192.168.10.10)
+CLA-SRV        ip 10.10.20.2/24 10.10.20.1          # VLAN 20, CLA-SW Gi0/2 (was 192.168.20.2/28)
+
+# ---------------- Clinic B (renumbered from 192.168.11/21/31.x) ----------------
+CLB-PC         ip 10.20.10.10/24 10.20.10.1         # VLAN 10, CLB-SW Gi0/1
+CLB-SRV        ip 10.20.20.2/24 10.20.20.1          # VLAN 20, CLB-SW Gi0/2
+
+# In production, EHR-SRV is the Ubuntu EHR server and AI-COLLECTOR is the
+# Splunk / Catalyst Center telemetry node. VPCS stands in for them in the lab
+# so the topology stays light enough for a modest lab VM.
