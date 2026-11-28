@@ -10,6 +10,7 @@ and configures every router over its console.
 
 | Path | Contents |
 | --- | --- |
+| `gns3/Pruhart-Health-AI-Network.gns3project` | GNS3 portable project exported from the running lab (import with File > Import portable project; base images not included) |
 | `scripts/gns3_build.py` | Builds the topology in GNS3, starts it, and configures the VyOS routers and OpenWrt APs |
 | `scripts/make_configs.py` | Generates the VyOS router configs in `configs/` |
 | `configs/*.vyos` | VyOS configuration commands per router, split into commit sections |
