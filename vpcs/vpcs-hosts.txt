@@ -1,22 +1,24 @@
-# VPCS end hosts - type these in each VPCS console, then "save"
-# Format: ip <address>/<mask> <gateway>
+# End hosts. gns3_build.py writes these into each VPCS startup script automatically.
+# To set one by hand: open the VPCS console, type the ip line, then "save".
 
-# ---------------- HQ ----------------
-STAFF-PC       ip 192.168.10.10/24 192.168.10.1     # VLAN 10, HQ-ACC1 Gi0/1
-EHR-SRV        ip 192.168.20.10/24 192.168.20.1     # VLAN 20, HQ-CORE Gi0/2 (unchanged EHR address)
-IOT-DEV        ip 192.168.30.10/24 192.168.30.1     # VLAN 30, HQ-ACC1 Gi0/2
-GUEST-PC       ip 192.168.40.10/24 192.168.40.1     # VLAN 40, HQ-ACC1 Gi0/3
-AI-COLLECTOR   ip 192.168.100.10/24 192.168.100.1   # VLAN 100, HQ-CORE Gi0/3 (NetFlow/syslog/SNMP target)
-DMZ-PORTAL     ip 192.168.3.10/24 192.168.3.1       # DMZ, HQ-EDGE Gi0/2
+# ---------------- HQ (HQ-SW port -> VLAN) ----------------
+STAFF-PC       ip 192.168.10.10/24 192.168.10.1     # e1, VLAN 10 Staff
+EHR-SRV        ip 192.168.20.10/24 192.168.20.1     # e2, VLAN 20 Servers
+IOT-DEV        ip 192.168.30.10/24 192.168.30.1     # e3, VLAN 30 IoT
+GUEST-PC       ip 192.168.40.10/24 192.168.40.1     # e4, VLAN 40 Guest
+AI-COLLECTOR   ip 192.168.100.10/24 192.168.100.1   # e5, VLAN 100 Security/AI (NetFlow/syslog/SNMP target)
+DMZ-PORTAL     ip 192.168.3.10/24 192.168.3.1       # HQ-EDGE eth2, DMZ
 
 # ---------------- Clinic A (renumbered from 192.168.10/20/30.x) ----------------
-CLA-PC         ip 10.10.10.10/24 10.10.10.1         # VLAN 10, CLA-SW Gi0/1 (was 192.168.10.10)
-CLA-SRV        ip 10.10.20.2/24 10.10.20.1          # VLAN 20, CLA-SW Gi0/2 (was 192.168.20.2/28)
+CLA-PC         ip 10.10.10.10/24 10.10.10.1         # CLA-SW e1, VLAN 10
+CLA-SRV        ip 10.10.20.2/24 10.10.20.1          # CLA-SW e2, VLAN 20
+# CLA-WAP (OpenWrt) 10.10.30.2/24 gw 10.10.30.1     # CLA-SW e3, VLAN 30
 
 # ---------------- Clinic B (renumbered from 192.168.11/21/31.x) ----------------
-CLB-PC         ip 10.20.10.10/24 10.20.10.1         # VLAN 10, CLB-SW Gi0/1
-CLB-SRV        ip 10.20.20.2/24 10.20.20.1          # VLAN 20, CLB-SW Gi0/2
+CLB-PC         ip 10.20.10.10/24 10.20.10.1         # CLB-SW e1, VLAN 10
+CLB-SRV        ip 10.20.20.2/24 10.20.20.1          # CLB-SW e2, VLAN 20
+# CLB-WAP (OpenWrt) 10.20.30.2/24 gw 10.20.30.1     # CLB-SW e3, VLAN 30
 
-# In production, EHR-SRV is the Ubuntu EHR server and AI-COLLECTOR is the
-# Splunk / Catalyst Center telemetry node. VPCS stands in for them in the lab
-# so the topology stays light enough for a modest lab VM.
+# ---------------- Security monitoring segment (HQ-TAP hub) ----------------
+# HQ-IDS (OPNsense)  LAN 192.168.2.5/24   Suricata sensor on the tap
+# SOC-WS (webterm)   192.168.2.20/24 gw 192.168.2.1   Firefox for the OPNsense GUI

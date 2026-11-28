@@ -1,98 +1,69 @@
 # Build guide
 
-Two ways to build the lab: let the script do it, or build it by hand in
-the GNS3 GUI. Either way, finish with the verification checks.
-
-## Option 1: Scripted build
+## 1. Build and configure
 
 On the machine where the GNS3 server runs, from the repo root:
 
 ```bash
-# See which templates your GNS3 has (look for Cisco IOSv, Cisco IOSvL2, VPCS)
-python3 scripts/gns3_build.py --list-templates
-
-# Build the topology, start it and paste every config
-python3 scripts/gns3_build.py --push-configs
+python scripts/gns3_build.py --auto-auth --list-templates
+python scripts/gns3_build.py --auto-auth --push-configs
 ```
 
-The script creates the project **Pruhart-Health-AI-Network** from your
-installed templates. It places and names all 18 nodes, cables every link
-in the table below, and writes the VPCS addresses. It also draws labeled
-boxes around HQ, Clinic A and Clinic B. With `--push-configs` it starts the
-nodes, waits for each Cisco console, and pastes the matching file from
-`configs/`. IOSvL2 can take several minutes to boot.
+The second command does the following:
 
-- Leave out `--push-configs` to paste the configs yourself.
-- If it picks the wrong template, pass `--router-template "exact name"` and/or `--switch-template "exact name"`.
-- If the GNS3 server isn't at `http://127.0.0.1:3080`, pass `--server`. If it has auth enabled, add `--user` and `--password`.
-- If a device reports IOS errors at the end, open its console and paste that file by hand.
+1. Creates the project **Pruhart-Health-AI-Network** from your installed templates (VyOS, OPNsense, OpenWrt, webterm, VPCS, Ethernet switch, Ethernet hub).
+2. Places and names all 23 nodes and cables every link, including the switch VLAN port plans and the VPCS addresses.
+3. Starts the nodes.
+4. Logs in to each VyOS router's console and applies its file from `configs/`, committing one section at a time.
+5. Sets the OpenWrt access points' LAN addresses.
 
-Then open the project in the GNS3 GUI and go to **Verify**.
+Each router reports `all OK`, or lists any rejected command or failed commit
+section. Expect the first boot to take a few minutes.
 
-## Option 2: Manual build
+- **Re-run on an existing project:** add `--project Pruhart-Health-AI-Network`. It adds any missing nodes and re-applies the configs; set commands are safe to repeat.
+- **Configure only some devices:** add `--only HQ-EDGE,CLA-EDGE`.
+- **Server not on 127.0.0.1:3080:** pass `--server`. Use `--user`/`--password` instead of `--auto-auth` if needed.
+- **Change a design value** (addresses, peers, VLANs): edit `scripts/make_configs.py`, run it, then re-run the build with `--project`.
 
-### Nodes
+Open the project in the GNS3 GUI with **File > Open project**, then
+`...\GNS3\projects\<id>\Pruhart-Health-AI-Network.gns3`.
 
-| Node name | Template | RAM (suggested) |
-| --- | --- | --- |
-| ISP, HQ-EDGE, CLA-EDGE, CLB-EDGE | Cisco IOSv | 512 MB |
-| HQ-CORE, HQ-ACC1, CLA-SW, CLB-SW | Cisco IOSvL2 | 768 MB |
-| STAFF-PC, EHR-SRV, IOT-DEV, GUEST-PC, AI-COLLECTOR, DMZ-PORTAL, CLA-PC, CLA-SRV, CLB-PC, CLB-SRV | VPCS | n/a |
+## 2. IDS sensor (OPNsense + Suricata)
 
-With a different router image (for example a c7200), the commands still
-work, but interface names change (such as `FastEthernet0/0` or
-`GigabitEthernet1/0`). Rename the interfaces in each config to match.
+HQ-IDS sits on HQ-TAP, a hub between HQ-EDGE and HQ-CORE, so it receives a
+copy of all traffic between the WAN edge and the inside network.
 
-### Cabling
+1. Open the **HQ-IDS** console. Log in with the image's default console account. From the menu, choose **2) Set interface IP address**, pick **LAN**, and set `192.168.2.5`, prefix `24`, no upstream gateway and no DHCP server.
+2. Open the **SOC-WS** console (VNC). It's a webterm with Firefox on `192.168.2.20`. Browse to `https://192.168.2.5` and sign in to OPNsense.
+3. Go to **Services > Intrusion Detection > Administration**:
+   - Check **Enabled** and **Promiscuous mode**.
+   - Leave **IPS mode** off. The sensor is on a tap, so it detects and alerts.
+   - Set **Interfaces** to **LAN** and **Pattern matcher** to **Hyperscan** (if offered).
+   - Click **Apply**.
+4. On the **Download** tab, enable the ET open and Abuse.ch rule sets, then click **Download & Update Rules**. The lab has no internet access, so if the download fails, note it. The sensor runs with whatever rules are present.
+5. **Alerts** lists detections. To generate test traffic, ping or scan across the tunnel, for example from CLA-PC to 192.168.20.10.
 
-| From | To |
-| --- | --- |
-| ISP Gi0/0 | HQ-EDGE Gi0/0 |
-| ISP Gi0/1 | CLA-EDGE Gi0/0 |
-| ISP Gi0/2 | CLB-EDGE Gi0/0 |
-| HQ-EDGE Gi0/1 | HQ-CORE Gi0/0 |
-| HQ-EDGE Gi0/2 | DMZ-PORTAL e0 |
-| HQ-CORE Gi0/1 | HQ-ACC1 Gi0/0 |
-| HQ-CORE Gi0/2 | EHR-SRV e0 |
-| HQ-CORE Gi0/3 | AI-COLLECTOR e0 |
-| HQ-ACC1 Gi0/1 | STAFF-PC e0 |
-| HQ-ACC1 Gi0/2 | IOT-DEV e0 |
-| HQ-ACC1 Gi0/3 | GUEST-PC e0 |
-| CLA-EDGE Gi0/1 | CLA-SW Gi0/0 |
-| CLA-SW Gi0/1 | CLA-PC e0 |
-| CLA-SW Gi0/2 | CLA-SRV e0 |
-| CLB-EDGE Gi0/1 | CLB-SW Gi0/0 |
-| CLB-SW Gi0/1 | CLB-PC e0 |
-| CLB-SW Gi0/2 | CLB-SRV e0 |
-
-### Configs
-
-1. Start all nodes and wait for each IOSv/IOSvL2 console prompt.
-2. Answer **no** to the initial configuration dialog, then paste the matching file from `configs/`. Each file starts with `enable` and `configure terminal` and ends with `write memory`. Paste in chunks if the console drops characters.
-3. In each VPCS, paste its `ip ...` line from `vpcs/vpcs-hosts.txt`, then type `save`.
-
-## Verify
+## 3. Verify
 
 | Where | Command | Expected result |
 | --- | --- | --- |
-| HQ-EDGE | `show crypto ipsec sa \| include peer\|encaps\|decaps` | Both clinic peers listed, counters increasing |
-| HQ-EDGE | `show ip ospf neighbor` | FULL with 1.1.1.2 (core), 2.2.2.2 (Clinic A), 3.3.3.3 (Clinic B) |
-| HQ-EDGE | `show ip route ospf` | `O IA 10.10.0.0/16` and `O IA 10.20.0.0/16`, one summary per clinic |
+| HQ-EDGE | `show vpn ipsec sa` | Two SAs (CLA, CLB) up, with packet counters |
+| HQ-EDGE | `show ip ospf neighbor` | Full adjacencies with 1.1.1.2 (HQ-CORE), 2.2.2.2 (Clinic A) and 3.3.3.3 (Clinic B) |
+| HQ-EDGE | `show ip route ospf` | `10.10.0.0/16` and `10.20.0.0/16` as single inter-area routes |
 | CLA-PC | `ping 192.168.20.10` | Replies (clinic reaches the HQ EHR server through the tunnel) |
 | CLA-PC | `ping 10.20.10.10` | Replies (Clinic A to Clinic B through the HQ hub) |
 | CLA-PC | `ping 100.100.100.100` | Replies (local internet breakout with NAT) |
-| GUEST-PC | `ping 192.168.20.10` | Fails; HQ-CORE logs a GUEST-IN deny |
+| GUEST-PC | `ping 192.168.20.10` | Fails (guest isolated) |
 | GUEST-PC | `ping 100.100.100.100` | Replies (guest gets internet only) |
 | IOT-DEV | `ping 192.168.20.10` | Replies; `ping 192.168.10.10` fails (IoT restricted) |
-| HQ-EDGE | `show ip flow export` | Exporting to 192.168.100.10 port 2055 |
-| HQ-EDGE | `show ip nat translations` | Entries for internet-bound traffic only |
+| DMZ-PORTAL | `ping 192.168.10.10` | Fails (the DMZ can't reach inside) |
+| HQ-EDGE | `show flow-accounting` | Flows counted on eth1, eth2 and the VTIs |
+| HQ-IDS GUI | Intrusion Detection > Alerts | Alerts for test traffic once rules are loaded |
 
-If the tunnels don't come up, check `show crypto isakmp sa` (expect
-`QM_IDLE`), confirm both ends use the same key, and confirm the WAN works
-(`ping 198.51.100.2 source Gi0/0` from HQ-EDGE).
+If a tunnel is down, compare the two ends with `show vpn ike sa` and check
+that the ISP pings work (`ping 198.51.100.2` from HQ-EDGE).
 
-## Export
+## 4. Export
 
-Save every IOS node (`write memory`, already at the end of each config),
-then use **File > Export portable project**. Leave the base images out;
-they're large and licensed.
+Save each router (the build already runs `save`), then use **File > Export
+portable project** in GNS3. Leave the base images out.
