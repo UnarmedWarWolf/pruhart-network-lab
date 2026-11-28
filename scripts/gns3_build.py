@@ -10,6 +10,7 @@ the templates already installed in your GNS3:
   Ethernet switch       HQ-SW, CLA-SW, CLB-SW (VLAN access + 802.1Q trunk ports)
   Ethernet hub          HQ-TAP (copies HQ uplink traffic to the IDS)
   VPCS                  end hosts
+  webterm               SOC-WS analyst workstation (Firefox) for the OPNsense/Suricata GUI
 
 Usage
   python scripts/gns3_build.py --list-templates
@@ -48,6 +49,7 @@ NODES = {
     "DMZ-PORTAL":   ("vpcs",    190, -300),
     "HQ-TAP":       ("hub",       0, -190),
     "HQ-IDS":       ("ids",     190, -190),
+    "SOC-WS":       ("webterm", 330, -120),
     "HQ-CORE":      ("router",    0,  -80),
     "HQ-SW":        ("switch",    0,   40),
     "STAFF-PC":     ("vpcs",   -200,  170),
@@ -76,6 +78,7 @@ LINKS = [
     ("HQ-EDGE", "eth1", "HQ-TAP", "e0"),
     ("HQ-TAP", "e1", "HQ-CORE", "eth0"),
     ("HQ-TAP", "e2", "HQ-IDS", "e0"),
+    ("HQ-TAP", "e3", "SOC-WS", "eth0"),
     ("HQ-EDGE", "eth2", "DMZ-PORTAL", "e0"),
     ("HQ-CORE", "eth1", "HQ-SW", "e0"),
     ("HQ-SW", "e1", "STAFF-PC", "e0"),
@@ -115,6 +118,17 @@ VPCS_IP = {
     "CLA-SRV":      "10.10.20.2/24 10.10.20.1",
     "CLB-PC":       "10.20.10.10/24 10.20.10.1",
     "CLB-SRV":      "10.20.20.2/24 10.20.20.1",
+}
+
+DOCKER_NET = {
+    "SOC-WS": "auto eth0\niface eth0 inet static\n\taddress 192.168.2.20\n\tnetmask 255.255.255.0\n"
+              "\tgateway 192.168.2.1\n\tup echo nameserver 192.168.2.1 > /etc/resolv.conf\n",
+}
+
+# OpenWrt access points: LAN bridge (eth0) moved onto the clinic wireless VLAN
+WAP_CFG = {
+    "CLA-WAP": ("10.10.30.2", "10.10.30.1"),
+    "CLB-WAP": ("10.20.30.2", "10.20.30.1"),
 }
 
 SITES = [
@@ -204,6 +218,7 @@ def pick_templates(api):
         "switch": find(lambda t: t.get("template_type") == "ethernet_switch", "Ethernet switch"),
         "hub":    find(lambda t: t.get("template_type") == "ethernet_hub", "Ethernet hub"),
         "vpcs":   find(lambda t: t.get("template_type") == "vpcs", "VPCS"),
+        "webterm": find(lambda t: "webterm" in low(t), "webterm"),
     }
 
 
@@ -270,6 +285,9 @@ class Console:
         except (socket.timeout, BlockingIOError):
             pass
         chunk = strip_telnet(chunk)
+        # drop terminal control codes (colours, bracketed-paste markers) that VyOS
+        # prints around its prompt, so prompt detection sees plain text
+        chunk = re.sub(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Za-z0-9]|\x1b[=>]", b"", chunk)
         self.buf += chunk
         return chunk
 
@@ -280,7 +298,7 @@ class Console:
         rx = re.compile(pattern)
         deadline, last = time.time() + timeout, 0
         while time.time() < deadline:
-            self.read(1.0)
+            self.read(0.3)
             tail = self.buf[-800:].decode(errors="replace")
             m = rx.search(tail)
             if m:
@@ -381,6 +399,33 @@ def probe_vyos(host, port, name, boot_timeout):
     con.close()
 
 
+def push_openwrt(host, port, name, ip, gw, boot_timeout):
+    """OpenWrt has no console password by default: press Enter, then use uci."""
+    print(f"  {name}: waiting for OpenWrt console on {host}:{port}")
+    con = Console(host, port, name)
+    if not con.wait_for(r"root@[\w\-]+:[^#]*#\s*$", boot_timeout, poke=b"\r", poke_every=5):
+        print(f"  {name}: no shell prompt"); con.close(); return False
+    cmds = [
+        f"uci set system.@system[0].hostname='{name}'",
+        "uci set network.lan.proto='static'",
+        f"uci set network.lan.ipaddr='{ip}'",
+        "uci set network.lan.netmask='255.255.255.0'",
+        f"uci set network.lan.gateway='{gw}'",
+        f"uci add_list network.lan.dns='{gw}'",
+        "uci set dhcp.lan.ignore='1'",
+        "uci commit",
+        "/etc/init.d/system reload",
+        "/etc/init.d/network restart",
+    ]
+    for c in cmds:
+        con.buf = b""
+        con.send(c)
+        con.wait_for(r"#\s*$", 30)
+    con.close()
+    print(f"  {name}: LAN set to {ip}/24 via {gw}")
+    return True
+
+
 def load_vyos_lines(name):
     path = CONFIGS / f"{name}.vyos"
     if not path.exists():
@@ -419,54 +464,67 @@ def main():
 
     server_host = re.sub(r"^https?://", "", a.server).split(":")[0].split("/")[0]
 
+    tpl = pick_templates(api)
     if a.project:
         proj = next((x for x in api.call("GET", "/projects") if x["name"] == a.project), None)
         if not proj:
             sys.exit(f'No project named "{a.project}"')
         pid = proj["project_id"]
-        api.call("POST", f"/projects/{pid}/open", {})
+        api.call("POST", f"/projects/{pid}/open", {}, soft=True)
         nodes = {n["name"]: n for n in api.call("GET", f"/projects/{pid}/nodes")}
+        fresh = False
     else:
-        tpl = pick_templates(api)
         for k, t in tpl.items():
             print(f"  {k:<7} template: {t['name']}")
         if any(x["name"] == a.name for x in api.call("GET", "/projects")):
-            sys.exit(f'Project "{a.name}" already exists. Delete it in GNS3 or pass --name.')
+            sys.exit(f'Project "{a.name}" already exists. Delete it in GNS3 or pass --project to update it.')
         pid = api.call("POST", "/projects", {"name": a.name})["project_id"]
         print(f"Created project {a.name}")
+        nodes, fresh = {}, True
 
-        nodes = {}
-        for name, (kind, x, y) in NODES.items():
-            t = tpl[kind]
-            node = api.call("POST", f"/projects/{pid}/templates/{t['template_id']}",
-                            {"x": x, "y": y, "compute_id": t.get("compute_id") or "local"})
-            update = {"name": name}
-            if kind == "switch":
-                update["properties"] = {"ports_mapping": [
-                    {"name": f"Ethernet{n}", "port_number": n, "type": typ,
-                     "vlan": vlan, "ethertype": "0x8100" if typ == "dot1q" else ""}
-                    for n, (typ, vlan) in sorted(SWITCH_PORTS[name].items())]}
-            if kind == "router" and t.get("template_type") == "qemu":
-                update["properties"] = {"adapters": max(3, t.get("adapters") or 0)}
-            if kind == "ids" and t.get("template_type") == "qemu":
-                update["properties"] = {"adapters": max(2, t.get("adapters") or 0)}
-            node = api.call("PUT", f"/projects/{pid}/nodes/{node['node_id']}", update)
-            nodes[name] = node
-            print(f"  node  {name:<13} {kind}")
+    added = []
+    for name, (kind, x, y) in NODES.items():
+        if name in nodes:
+            continue
+        t = tpl[kind]
+        node = api.call("POST", f"/projects/{pid}/templates/{t['template_id']}",
+                        {"x": x, "y": y, "compute_id": t.get("compute_id") or "local"})
+        update = {"name": name}
+        if kind == "switch":
+            update["properties"] = {"ports_mapping": [
+                {"name": f"Ethernet{n}", "port_number": n, "type": typ,
+                 "vlan": vlan, "ethertype": "0x8100" if typ == "dot1q" else ""}
+                for n, (typ, vlan) in sorted(SWITCH_PORTS[name].items())]}
+        if kind == "router" and t.get("template_type") == "qemu":
+            update["properties"] = {"adapters": max(3, t.get("adapters") or 0)}
+        if kind == "ids" and t.get("template_type") == "qemu":
+            update["properties"] = {"adapters": max(2, t.get("adapters") or 0)}
+        node = api.call("PUT", f"/projects/{pid}/nodes/{node['node_id']}", update)
+        nodes[name] = node
+        added.append(name)
+        print(f"  node  {name:<13} {kind}")
 
-        for an, ap, bn, bp in LINKS:
-            aa, apn = find_port(nodes[an], ap)
-            ba, bpn = find_port(nodes[bn], bp)
-            api.call("POST", f"/projects/{pid}/links", {"nodes": [
-                {"node_id": nodes[an]["node_id"], "adapter_number": aa, "port_number": apn,
-                 "label": {"text": ap}},
-                {"node_id": nodes[bn]["node_id"], "adapter_number": ba, "port_number": bpn,
-                 "label": {"text": bp}}]})
-            print(f"  link  {an} {ap} <-> {bn} {bp}")
+    for an, ap, bn, bp in LINKS:
+        if not fresh and an not in added and bn not in added:
+            continue
+        aa, apn = find_port(nodes[an], ap)
+        ba, bpn = find_port(nodes[bn], bp)
+        api.call("POST", f"/projects/{pid}/links", {"nodes": [
+            {"node_id": nodes[an]["node_id"], "adapter_number": aa, "port_number": apn,
+             "label": {"text": ap}},
+            {"node_id": nodes[bn]["node_id"], "adapter_number": ba, "port_number": bpn,
+             "label": {"text": bp}}]})
+        print(f"  link  {an} {ap} <-> {bn} {bp}")
 
-        for name, ip in VPCS_IP.items():
+    for name, ip in VPCS_IP.items():
+        if fresh or name in added:
             api.call("POST", f"/projects/{pid}/nodes/{nodes[name]['node_id']}/files/startup.vpc",
                      raw=f"set pcname {name}\nip {ip}\n")
+    for name, text in DOCKER_NET.items():
+        if fresh or name in added:
+            api.call("POST", f"/projects/{pid}/nodes/{nodes[name]['node_id']}/files/etc/network/interfaces",
+                     raw=text, soft=True)
+    if fresh:
         for label, x, y, w, h, colour in SITES:
             api.call("POST", f"/projects/{pid}/drawings", {"x": x, "y": y, "z": 0, "svg": svg_box(w, h, colour)})
             api.call("POST", f"/projects/{pid}/drawings", {"x": x + 10, "y": y + 8, "z": 1, "svg": svg_text(label, colour)})
@@ -501,13 +559,21 @@ def main():
     wanted = [n for n, (k, _, _) in NODES.items() if k == "router"]
     if a.only:
         wanted = [n.strip() for n in a.only.split(",")]
+    routers = [n for n in wanted if NODES.get(n, ("",))[0] == "router"]
     results = {}
-    for name in wanted:
+    for name in routers:
         lines = load_vyos_lines(name)
         if lines is None:
             print(f"  {name}: no configs/{name}.vyos, skipped"); continue
         try:
             results[name] = push_vyos(*console_of(name), name, lines, a.boot_timeout)
+        except OSError as e:
+            print(f"  {name}: console error {e}"); results[name] = False
+    for name, (ip, gw) in WAP_CFG.items():
+        if a.only and name not in wanted:
+            continue
+        try:
+            results[name] = push_openwrt(*console_of(name), name, ip, gw, a.boot_timeout)
         except OSError as e:
             print(f"  {name}: console error {e}"); results[name] = False
     bad = [n for n, ok in results.items() if not ok]
