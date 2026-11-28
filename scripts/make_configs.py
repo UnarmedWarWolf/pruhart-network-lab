@@ -33,8 +33,7 @@ def common(host, mgmt_src):
         f"set system host-name {host}",
         "set service ssh port 22",
         "commit",
-        f"set system syslog host {COLLECTOR} facility all level info",   # VyOS 1.4
-        f"set system syslog remote {COLLECTOR} facility all level info", # VyOS 1.5 (one of the two is rejected)
+        f"set system syslog remote {COLLECTOR} facility all level info",  # VyOS 1.5 syntax (1.4: 'syslog host')
         "commit",
         "set service snmp v3 engineid '000000000000000000000001'",
         "set service snmp v3 view ALL oid 1",
