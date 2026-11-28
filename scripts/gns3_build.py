@@ -551,8 +551,11 @@ def main():
         if name in nodes:
             continue
         t = tpl[kind]
+        compute = t.get("compute_id") or "local"
+        if kind == "nat":   # the NAT cloud must live on the GNS3 VM, next to the qemu nodes
+            compute = tpl["router"].get("compute_id") or "vm"
         node = api.call("POST", f"/projects/{pid}/templates/{t['template_id']}",
-                        {"x": x, "y": y, "compute_id": t.get("compute_id") or "local"})
+                        {"x": x, "y": y, "compute_id": compute})
         update = {"name": name}
         if kind == "switch":
             update["properties"] = {"ports_mapping": [
