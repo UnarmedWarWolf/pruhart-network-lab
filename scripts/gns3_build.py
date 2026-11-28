@@ -502,7 +502,6 @@ PING_CHECKS = [
     ("IOT-DEV", "192.168.20.10", True, "IoT may reach the EHR server"),
     ("IOT-DEV", "192.168.10.10", False, "IoT is blocked from staff workstations"),
     ("DMZ-PORTAL", "192.168.10.10", False, "DMZ cannot open sessions into the inside network"),
-    ("STAFF-PC", "192.168.2.5", True, "HQ reaches the IDS sensor"),
 ]
 SHOW_CHECKS = [
     ("HQ-EDGE", "show vpn ipsec sa", r"CLA.*up|up.*CLA", "IPsec SA to Clinic A is up"),
@@ -698,7 +697,7 @@ def main():
             api.call("POST", f"/projects/{pid}/drawings", {"x": x, "y": y, "z": 1, "svg": svg_text(text, "#424242", 12)})
         print("  VPCS addresses and site drawings added")
 
-    if not (a.start or a.push_configs or a.probe):
+    if not (a.start or a.push_configs or a.probe or a.verify):
         print("\nTopology built. Open it in GNS3 (File > Open project if it isn't shown).")
         return
 

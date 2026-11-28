@@ -45,6 +45,14 @@ copy of all traffic between the WAN edge and the inside network.
 
 ## 3. Verify
 
+Run the checks automatically:
+
+```bash
+python scripts/gns3_build.py --auto-auth --project Pruhart-Health-AI-Network --verify
+```
+
+It logs in to HQ-EDGE for the tunnel, OSPF and IDS checks and pings from the VPCS hosts, then prints PASS or FAIL for each. The same checks by hand:
+
 | Where | Command | Expected result |
 | --- | --- | --- |
 | HQ-EDGE | `show vpn ipsec sa` | Two SAs (CLA, CLB) up, with packet counters |
@@ -58,6 +66,7 @@ copy of all traffic between the WAN edge and the inside network.
 | IOT-DEV | `ping 192.168.20.10` | Replies; `ping 192.168.10.10` fails (IoT restricted) |
 | DMZ-PORTAL | `ping 192.168.10.10` | Fails (the DMZ can't reach inside) |
 | HQ-EDGE | `show flow-accounting` | Flows counted on eth1, eth2 and the VTIs |
+| HQ-EDGE | `ping 192.168.2.5 count 2` | Replies (IDS sensor on the monitoring segment; it is managed only from SOC-WS) |
 | HQ-IDS GUI | Intrusion Detection > Alerts | Alerts for test traffic once rules are loaded |
 
 If a tunnel is down, compare the two ends with `show vpn ike sa` and check
