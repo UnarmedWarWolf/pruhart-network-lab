@@ -295,19 +295,34 @@ class Console:
 
 
 def vyos_login(con, boot_timeout):
-    m = con.wait_for(r"(login:\s*$|vyos@[\w\-]+:~\$\s*$|\$\s*$|#\s*$)", boot_timeout, poke=b"\r")
-    if not m:
-        return False
-    if "login" in m.group(0):
-        con.buf = b""
-        con.send("vyos")
-        if not con.wait_for(r"[Pp]assword:\s*$", 20):
-            return False
-        con.buf = b""
-        con.send("vyos")
-        if not con.wait_for(r"\$\s*$", 30, poke=b"\r", poke_every=8):
-            return False
-    return True
+    """Log in on the serial console. Boot/kernel messages can interleave with the
+    prompts, so look for each prompt anywhere in the recent output, not only at the end."""
+    deadline = time.time() + boot_timeout
+    con.buf, state, last_action = b"", "start", 0.0
+    while time.time() < deadline:
+        con.read(1.0)
+        tail = con.buf[-600:].decode(errors="replace")
+        if re.search(r"vyos@[\w\-]+(:~)?[\$#]", tail):
+            if state == "start":                     # already logged in from an earlier run
+                con.send("exit") if tail.rstrip().endswith("#") else None
+            return True
+        if state in ("start", "retry") and re.search(r"login:", tail):
+            con.buf, state, last_action = b"", "user", time.time()
+            con.send("vyos")
+            continue
+        if state == "user" and re.search(r"[Pp]assword:", tail):
+            con.buf, state, last_action = b"", "pass", time.time()
+            con.send("vyos")
+            continue
+        if state == "pass" and "Login incorrect" in tail:
+            con.buf, state = b"", "retry"
+            continue
+        if time.time() - last_action > 8:            # nudge the console for a fresh prompt
+            con.sock.sendall(b"\r")
+            last_action = time.time()
+            if state in ("user", "pass"):
+                state = "retry"
+    return False
 
 
 def vyos_command(con, command, timeout=30):
