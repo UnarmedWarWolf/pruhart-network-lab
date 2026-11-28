@@ -140,7 +140,7 @@ class Api:
             token = base64.b64encode(f"{user}:{password or ''}".encode()).decode()
             self.auth = f"Basic {token}"
 
-    def call(self, method, path, body=None, raw=None, ok_missing=False):
+    def call(self, method, path, body=None, raw=None, ok_missing=False, timeout=120, soft=False):
         data, headers = None, {}
         if raw is not None:
             data, headers["Content-Type"] = raw.encode(), "application/octet-stream"
@@ -150,17 +150,25 @@ class Api:
             headers["Authorization"] = self.auth
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 text = r.read().decode() or "null"
                 try:
                     return json.loads(text)
                 except json.JSONDecodeError:
                     return text
+        except (socket.timeout, TimeoutError):
+            if soft:
+                return None
+            sys.exit(f"GNS3 API timeout on {method} {path}")
         except urllib.error.HTTPError as e:
+            if soft:
+                return None
             if ok_missing and e.code == 404:
                 return None
             sys.exit(f"GNS3 API error {e.code} on {method} {path}: {e.read().decode(errors='replace')}")
         except urllib.error.URLError as e:
+            if soft:
+                return None
             sys.exit(f"Cannot reach the GNS3 server at {self.base}: {e.reason}")
 
 
@@ -315,24 +323,38 @@ def push_vyos(host, port, name, lines, boot_timeout):
     if not vyos_login(con, boot_timeout):
         print(f"  {name}: no login prompt within {boot_timeout}s")
         con.close(); return False
+    ver = vyos_command(con, "show version | grep -i -E '^Version'", 20)
+    m = re.search(r"Version:\s*(\S+)", ver)
+    print(f"  {name}: logged in, VyOS {m.group(1) if m else '(version not read)'}")
     vyos_command(con, "configure")
-    errors = []
+    if lines and lines[-1] != "commit":
+        lines = lines + ["commit"]
+    errors, failed_sections, section, sent = [], [], 1, 0
     for line in lines:
+        if line == "commit":
+            out = vyos_command(con, "commit", 300)
+            if re.search(r"(Commit failed|commit failed|failed)", out):
+                failed_sections.append(section)
+                print(f"  {name}: section {section} commit FAILED, discarded:")
+                print("      " + "\n      ".join(out.strip().splitlines()[-8:]))
+                vyos_command(con, "discard", 30)
+            section += 1
+            continue
         out = vyos_command(con, line, 20)
-        if re.search(r"(Invalid command|is not valid|Configuration path: .* is not valid|Set failed|Error)", out):
+        sent += 1
+        if re.search(r"(Invalid command|is not valid|Set failed)", out):
             errors.append(line)
-    print(f"  {name}: {len(lines)} set commands sent, committing")
-    out = vyos_command(con, "commit", 240)
-    commit_ok = not re.search(r"(Commit failed|failed|Error)", out)
     vyos_command(con, "save", 60)
-    vyos_command(con, "exit discard" if not commit_ok else "exit", 20)
+    vyos_command(con, "exit", 20)
     con.close()
     if errors:
-        print(f"  {name}: {len(errors)} command(s) rejected, e.g. {errors[:3]}")
-    print(f"  {name}: commit {'OK' if commit_ok else 'FAILED - check the console'}")
-    if not commit_ok:
-        print("      " + "\n      ".join(out.strip().splitlines()[-12:]))
-    return commit_ok and not errors
+        print(f"  {name}: {len(errors)} command(s) rejected:")
+        for e in errors[:8]:
+            print(f"      {e}")
+    ok = not errors and not failed_sections
+    print(f"  {name}: {sent} commands, {section - 1} commit section(s), "
+          f"{'all OK' if ok else 'see errors above'}")
+    return ok
 
 
 def probe_vyos(host, port, name, boot_timeout):
@@ -441,8 +463,11 @@ def main():
         print("\nTopology built. Open it in GNS3 (File > Open project if it isn't shown).")
         return
 
-    print("Starting all nodes...")
-    api.call("POST", f"/projects/{pid}/nodes/start")
+    print("Starting nodes (already-running nodes are skipped)...")
+    for n in api.call("GET", f"/projects/{pid}/nodes"):
+        if n.get("status") != "started":
+            api.call("POST", f"/projects/{pid}/nodes/{n['node_id']}/start", {}, timeout=20, soft=True)
+    print("  start requests sent")
 
     def console_of(name):
         n = api.call("GET", f"/projects/{pid}/nodes/{nodes[name]['node_id']}")
