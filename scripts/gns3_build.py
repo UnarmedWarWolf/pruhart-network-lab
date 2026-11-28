@@ -11,6 +11,7 @@ the templates already installed in your GNS3:
   Ethernet hub          HQ-TAP (copies HQ uplink traffic to the IDS)
   VPCS                  end hosts
   webterm               SOC-WS analyst workstation (Firefox) for the OPNsense/Suricata GUI
+  NAT                   IDS-NAT: internet for the IDS rule-set downloads (OPNsense WAN)
 
 Usage
   python scripts/gns3_build.py --list-templates
@@ -50,6 +51,7 @@ NODES = {
     "HQ-TAP":       ("hub",       0, -190),
     "HQ-IDS":       ("ids",     190, -190),
     "SOC-WS":       ("webterm", 330, -120),
+    "IDS-NAT":      ("nat",     330, -250),
     "HQ-CORE":      ("router",    0,  -80),
     "HQ-SW":        ("switch",    0,   40),
     "STAFF-PC":     ("vpcs",   -200,  170),
@@ -86,7 +88,7 @@ LINKS = [
     ("HQ-SW", "e3", "IOT-DEV", "e0"),
     ("HQ-SW", "e4", "GUEST-PC", "e0"),
     ("HQ-SW", "e5", "AI-COLLECTOR", "e0"),
-    ("HQ-SW", "e6", "HQ-IDS", "e1"),
+    ("IDS-NAT", "nat0", "HQ-IDS", "e1"),
     ("CLA-EDGE", "eth1", "CLA-SW", "e0"),
     ("CLA-SW", "e1", "CLA-PC", "e0"),
     ("CLA-SW", "e2", "CLA-SRV", "e0"),
@@ -125,6 +127,9 @@ DOCKER_NET = {
               "\tgateway 192.168.2.1\n\tup echo nameserver 192.168.2.1 > /etc/resolv.conf\n",
 }
 
+# OPNsense IDS sensor: LAN (vtnet0, on HQ-TAP) address
+IDS_CFG = {"HQ-IDS": ("192.168.2.5", "24")}
+
 # OpenWrt access points: LAN bridge (eth0) moved onto the clinic wireless VLAN
 WAP_CFG = {
     "CLA-WAP": ("10.10.30.2", "10.10.30.1"),
@@ -140,8 +145,8 @@ SITES = [
 NOTES = [
     (-700, 340, "IPsec VTI tunnels: HQ-CLA 172.31.10.0/30, HQ-CLB 172.31.20.0/30 | OSPF area 0 | "
                 "NetFlow/syslog/SNMP -> AI-COLLECTOR 192.168.100.10"),
-    (-700, 362, "HQ-IDS: OPNsense Suricata sensor on HQ-TAP (copy of all HQ WAN traffic), "
-                "management on VLAN 99 192.168.99.5"),
+    (-700, 362, "HQ-IDS: OPNsense Suricata sensor on HQ-TAP (copy of all HQ WAN traffic) 192.168.2.5 | "
+                "SOC-WS analyst workstation 192.168.2.20 | IDS-NAT: rule-set updates"),
 ]
 
 
@@ -219,6 +224,7 @@ def pick_templates(api):
         "hub":    find(lambda t: t.get("template_type") == "ethernet_hub", "Ethernet hub"),
         "vpcs":   find(lambda t: t.get("template_type") == "vpcs", "VPCS"),
         "webterm": find(lambda t: "webterm" in low(t), "webterm"),
+        "nat":    find(lambda t: t.get("template_type") == "nat", "NAT"),
     }
 
 
@@ -426,6 +432,64 @@ def push_openwrt(host, port, name, ip, gw, boot_timeout):
     return True
 
 
+def push_opnsense(host, port, name, ip, bits, boot_timeout):
+    """Set the OPNsense LAN address from the console menu (option 2)."""
+    print(f"  {name}: waiting for OPNsense console on {host}:{port}")
+    con = Console(host, port, name)
+    deadline = time.time() + boot_timeout
+    state, last = "start", 0.0
+    while time.time() < deadline:
+        con.read(0.5)
+        tail = con.buf[-1500:].decode(errors="replace")
+        if "Enter an option:" in tail:
+            break
+        if state in ("start", "retry") and re.search(r"login:\s*$", tail):
+            con.buf, state, last = b"", "user", time.time(); con.send("root"); continue
+        if state == "user" and "Password:" in tail:
+            con.buf, state, last = b"", "pass", time.time(); con.send("opnsense"); continue
+        if time.time() - last > 8:
+            con.sock.sendall(b"\r"); last = time.time()
+            if state in ("user", "pass"):
+                state = "retry"
+    else:
+        print(f"  {name}: menu not reached"); con.close(); return False
+    answers = [
+        (r"Enter the number of the interface", "1"),
+        (r"via DHCP\?", "n"),
+        (r"Enter the new LAN IPv4 address", ip),
+        (r"subnet bit count", bits),
+        (r"upstream gateway", ""),
+        (r"via WAN tracking\?", "n"),
+        (r"via DHCP6\?", "n"),
+        (r"Enter the new LAN IPv6 address", ""),
+        (r"enable the DHCP server", "n"),
+        (r"HTTPS to HTTP\?", "n"),
+        (r"self-signed web GUI certificate\?", "n"),
+        (r"Restore web GUI access defaults\?", "n"),
+    ]
+    con.buf = b""
+    con.send("2")
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        con.read(0.5)
+        text = con.buf.decode(errors="replace")
+        if "Press <ENTER> to continue" in text or (re.search(r"Enter an option:\s*$", text) and len(text) > 200):
+            con.send("")
+            con.close()
+            print(f"  {name}: LAN set to {ip}/{bits}")
+            return True
+        lines = text.rstrip().splitlines()
+        last_line = " ".join(lines[-3:])  # prompts can end with a "> " line
+        for rx, ans in answers:
+            if re.search(rx, last_line):
+                con.buf = b""
+                con.send(ans)
+                break
+    con.close()
+    print(f"  {name}: interface menu did not finish - set the LAN address by hand (menu option 2)")
+    return False
+
+
 def load_vyos_lines(name):
     path = CONFIGS / f"{name}.vyos"
     if not path.exists():
@@ -504,9 +568,27 @@ def main():
         added.append(name)
         print(f"  node  {name:<13} {kind}")
 
+    if not fresh:
+        wanted_ends = set()
+        for an, ap, bn, bp in LINKS:
+            if an in nodes and bn in nodes:
+                wanted_ends.add(frozenset([(an, find_port(nodes[an], ap)), (bn, find_port(nodes[bn], bp))]))
+        by_id = {n["node_id"]: name for name, n in nodes.items()}
+        existing = set()
+        for link in api.call("GET", f"/projects/{pid}/links"):
+            ends = frozenset((by_id.get(e["node_id"]), (e["adapter_number"], e["port_number"]))
+                             for e in link["nodes"])
+            if all(name in NODES for name, _ in ends) and ends not in wanted_ends:
+                api.call("DELETE", f"/projects/{pid}/links/{link['link_id']}", soft=True)
+                print("  removed link " + " <-> ".join(f"{n}" for n, _ in ends))
+            else:
+                existing.add(ends)
+
     for an, ap, bn, bp in LINKS:
-        if not fresh and an not in added and bn not in added:
-            continue
+        if not fresh:
+            ends = frozenset([(an, find_port(nodes[an], ap)), (bn, find_port(nodes[bn], bp))])
+            if ends in existing:
+                continue
         aa, apn = find_port(nodes[an], ap)
         ba, bpn = find_port(nodes[bn], bp)
         api.call("POST", f"/projects/{pid}/links", {"nodes": [
@@ -574,6 +656,13 @@ def main():
             continue
         try:
             results[name] = push_openwrt(*console_of(name), name, ip, gw, a.boot_timeout)
+        except OSError as e:
+            print(f"  {name}: console error {e}"); results[name] = False
+    for name, (ip, bits) in IDS_CFG.items():
+        if a.only and name not in wanted:
+            continue
+        try:
+            results[name] = push_opnsense(*console_of(name), name, ip, bits, a.boot_timeout)
         except OSError as e:
             print(f"  {name}: console error {e}"); results[name] = False
     bad = [n for n, ok in results.items() if not ok]
