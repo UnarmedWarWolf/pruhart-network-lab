@@ -304,7 +304,7 @@ def vyos_login(con, boot_timeout):
         tail = con.buf[-600:].decode(errors="replace")
         if re.search(r"vyos@[\w\-]+(:~)?[\$#]", tail):
             if state == "start":                     # already logged in from an earlier run
-                con.send("exit") if tail.rstrip().endswith("#") else None
+                con.send("exit discard") if tail.rstrip().endswith("#") else None
             return True
         if state in ("start", "retry") and re.search(r"login:", tail):
             con.buf, state, last_action = b"", "user", time.time()
