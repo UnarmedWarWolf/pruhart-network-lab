@@ -1,38 +1,34 @@
 #!/usr/bin/env python3
-"""Build the Pruhart Health lab in GNS3 through the GNS3 server REST API.
+"""Build the Pruhart network lab in GNS3 through the GNS3 server REST API.
 
-Run this on the machine where the GNS3 server runs (your lab VM or workstation),
-from the root of the repository. It uses the templates already installed in
-your GNS3, so image file names never have to match.
+Run on the machine where the GNS3 server runs, from the repo root. It uses
+the templates already installed in your GNS3:
 
-What it does
-  1. Finds your Cisco IOSv, Cisco IOSvL2 and VPCS templates.
-  2. Creates a new project and places all 18 nodes in a three-site layout.
-  3. Cables every link exactly as in docs/BUILD-GUIDE.md.
-  4. Writes each VPCS startup script (hostname + IP address).
-  5. Draws a labeled box around HQ, Clinic A and Clinic B.
-  6. Optional (--push-configs): starts all nodes, waits for the Cisco consoles,
-     and pastes the matching file from configs/ into each one.
+  VyOS                  routers: ISP, HQ-EDGE, HQ-CORE, CLA-EDGE, CLB-EDGE
+  OPNsense              HQ-IDS (Suricata IDS sensor on the HQ uplink tap)
+  OpenWrt               clinic wireless access points
+  Ethernet switch       HQ-SW, CLA-SW, CLB-SW (VLAN access + 802.1Q trunk ports)
+  Ethernet hub          HQ-TAP (copies HQ uplink traffic to the IDS)
+  VPCS                  end hosts
 
 Usage
-  python3 scripts/gns3_build.py --list-templates
-  python3 scripts/gns3_build.py                      # build topology only
-  python3 scripts/gns3_build.py --push-configs       # build, start, configure
+  python scripts/gns3_build.py --list-templates
+  python scripts/gns3_build.py                  # build topology only
+  python scripts/gns3_build.py --start          # build and start every node
+  python scripts/gns3_build.py --push-configs   # also configure VyOS routers
+  python scripts/gns3_build.py --project NAME --push-configs --only HQ-EDGE
+                                               # (re)configure nodes in an existing project
 
-Options worth knowing
-  --server http://127.0.0.1:3080   GNS3 server URL (default shown)
-  --user / --password              only if your GNS3 server has auth enabled
-  --router-template "exact name"   if auto-detection picks the wrong template
-  --switch-template "exact name"
-  --name "Pruhart-Health-AI-Network"
+GNS3 server auth: pass --user/--password, or --auto-auth to read them from the
+local GNS3 server config (gns3_server.ini) without printing them.
 
-Standard library only (Python 3.8+). No installs needed.
-Afterwards, open the project in the GNS3 GUI, check it, then use
-File > Export portable project to share or archive it.
+Standard library only (Python 3.8+).
 """
 import argparse
 import base64
+import configparser
 import json
+import os
 import pathlib
 import re
 import socket
@@ -44,52 +40,69 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONFIGS = ROOT / "configs"
 
-# ---------------------------------------------------------------------------
-# Topology: name -> (kind, x, y).  kind: router | switch | vpcs
-# ---------------------------------------------------------------------------
+# name -> (kind, x, y)
 NODES = {
-    "ISP":          ("router",    0, -420),
-    # HQ (centre)
-    "HQ-EDGE":      ("router",    0, -250),
-    "DMZ-PORTAL":   ("vpcs",    170, -250),
-    "HQ-CORE":      ("switch",    0,  -90),
-    "EHR-SRV":      ("vpcs",   -160,   40),
-    "AI-COLLECTOR": ("vpcs",    160,   40),
-    "HQ-ACC1":      ("switch",    0,   90),
-    "STAFF-PC":     ("vpcs",   -150,  230),
-    "IOT-DEV":      ("vpcs",      0,  230),
-    "GUEST-PC":     ("vpcs",    150,  230),
-    # Clinic A (left)
-    "CLA-EDGE":     ("router", -480, -250),
-    "CLA-SW":       ("switch", -480,  -60),
-    "CLA-PC":       ("vpcs",   -560,  110),
-    "CLA-SRV":      ("vpcs",   -400,  110),
-    # Clinic B (right)
-    "CLB-EDGE":     ("router",  480, -250),
-    "CLB-SW":       ("switch",  480,  -60),
-    "CLB-PC":       ("vpcs",    400,  110),
-    "CLB-SRV":      ("vpcs",    560,  110),
+    "ISP":          ("router",    0, -460),
+    # HQ
+    "HQ-EDGE":      ("router",    0, -300),
+    "DMZ-PORTAL":   ("vpcs",    190, -300),
+    "HQ-TAP":       ("hub",       0, -190),
+    "HQ-IDS":       ("ids",     190, -190),
+    "HQ-CORE":      ("router",    0,  -80),
+    "HQ-SW":        ("switch",    0,   40),
+    "STAFF-PC":     ("vpcs",   -200,  170),
+    "EHR-SRV":      ("vpcs",   -100,  230),
+    "IOT-DEV":      ("vpcs",      0,  170),
+    "GUEST-PC":     ("vpcs",    100,  230),
+    "AI-COLLECTOR": ("vpcs",    200,  170),
+    # Clinic A
+    "CLA-EDGE":     ("router", -520, -300),
+    "CLA-SW":       ("switch", -520, -110),
+    "CLA-PC":       ("vpcs",   -620,   60),
+    "CLA-SRV":      ("vpcs",   -520,   60),
+    "CLA-WAP":      ("wap",    -420,   60),
+    # Clinic B
+    "CLB-EDGE":     ("router",  520, -300),
+    "CLB-SW":       ("switch",  520, -110),
+    "CLB-PC":       ("vpcs",    420,   60),
+    "CLB-SRV":      ("vpcs",    520,   60),
+    "CLB-WAP":      ("wap",     620,   60),
 }
 
 LINKS = [
-    ("ISP", "Gi0/0", "HQ-EDGE", "Gi0/0"),
-    ("ISP", "Gi0/1", "CLA-EDGE", "Gi0/0"),
-    ("ISP", "Gi0/2", "CLB-EDGE", "Gi0/0"),
-    ("HQ-EDGE", "Gi0/1", "HQ-CORE", "Gi0/0"),
-    ("HQ-EDGE", "Gi0/2", "DMZ-PORTAL", "e0"),
-    ("HQ-CORE", "Gi0/1", "HQ-ACC1", "Gi0/0"),
-    ("HQ-CORE", "Gi0/2", "EHR-SRV", "e0"),
-    ("HQ-CORE", "Gi0/3", "AI-COLLECTOR", "e0"),
-    ("HQ-ACC1", "Gi0/1", "STAFF-PC", "e0"),
-    ("HQ-ACC1", "Gi0/2", "IOT-DEV", "e0"),
-    ("HQ-ACC1", "Gi0/3", "GUEST-PC", "e0"),
-    ("CLA-EDGE", "Gi0/1", "CLA-SW", "Gi0/0"),
-    ("CLA-SW", "Gi0/1", "CLA-PC", "e0"),
-    ("CLA-SW", "Gi0/2", "CLA-SRV", "e0"),
-    ("CLB-EDGE", "Gi0/1", "CLB-SW", "Gi0/0"),
-    ("CLB-SW", "Gi0/1", "CLB-PC", "e0"),
-    ("CLB-SW", "Gi0/2", "CLB-SRV", "e0"),
+    ("ISP", "eth0", "HQ-EDGE", "eth0"),
+    ("ISP", "eth1", "CLA-EDGE", "eth0"),
+    ("ISP", "eth2", "CLB-EDGE", "eth0"),
+    ("HQ-EDGE", "eth1", "HQ-TAP", "e0"),
+    ("HQ-TAP", "e1", "HQ-CORE", "eth0"),
+    ("HQ-TAP", "e2", "HQ-IDS", "e0"),
+    ("HQ-EDGE", "eth2", "DMZ-PORTAL", "e0"),
+    ("HQ-CORE", "eth1", "HQ-SW", "e0"),
+    ("HQ-SW", "e1", "STAFF-PC", "e0"),
+    ("HQ-SW", "e2", "EHR-SRV", "e0"),
+    ("HQ-SW", "e3", "IOT-DEV", "e0"),
+    ("HQ-SW", "e4", "GUEST-PC", "e0"),
+    ("HQ-SW", "e5", "AI-COLLECTOR", "e0"),
+    ("HQ-SW", "e6", "HQ-IDS", "e1"),
+    ("CLA-EDGE", "eth1", "CLA-SW", "e0"),
+    ("CLA-SW", "e1", "CLA-PC", "e0"),
+    ("CLA-SW", "e2", "CLA-SRV", "e0"),
+    ("CLA-SW", "e3", "CLA-WAP", "e0"),
+    ("CLB-EDGE", "eth1", "CLB-SW", "e0"),
+    ("CLB-SW", "e1", "CLB-PC", "e0"),
+    ("CLB-SW", "e2", "CLB-SRV", "e0"),
+    ("CLB-SW", "e3", "CLB-WAP", "e0"),
 ]
+
+# Ethernet switch port plans: port -> ("dot1q", None) or ("access", vlan)
+SWITCH_PORTS = {
+    "HQ-SW": {0: ("dot1q", 1), 1: ("access", 10), 2: ("access", 20), 3: ("access", 30),
+              4: ("access", 40), 5: ("access", 100), 6: ("access", 99), 7: ("access", 99)},
+    "CLA-SW": {0: ("dot1q", 1), 1: ("access", 10), 2: ("access", 20), 3: ("access", 30),
+               4: ("access", 40), 5: ("access", 99), 6: ("access", 99), 7: ("access", 99)},
+    "CLB-SW": {0: ("dot1q", 1), 1: ("access", 10), 2: ("access", 20), 3: ("access", 30),
+               4: ("access", 40), 5: ("access", 99), 6: ("access", 99), 7: ("access", 99)},
+}
 
 VPCS_IP = {
     "STAFF-PC":     "192.168.10.10/24 192.168.10.1",
@@ -104,20 +117,20 @@ VPCS_IP = {
     "CLB-SRV":      "10.20.20.2/24 10.20.20.1",
 }
 
-# Site boxes: (label, x, y, width, height, colour)
 SITES = [
-    ("Clinic A - 10.10.0.0/16", -640, -320, 330, 520, "#2e7d32"),
-    ("Headquarters - 192.168.0.0/16 (VLANs 10/20/30/40/99/100, DMZ)",
-     -260, -320, 520, 640, "#1565c0"),
-    ("Clinic B - 10.20.0.0/16", 330, -320, 330, 520, "#6a1b9a"),
-    ("Internet / ISP (RFC 5737 test ranges)", -150, -470, 300, 120, "#757575"),
+    ("Clinic A - 10.10.0.0/16", -700, -360, 380, 520, "#2e7d32"),
+    ("Headquarters - 192.168.0.0/16", -280, -360, 560, 680, "#1565c0"),
+    ("Clinic B - 10.20.0.0/16", 320, -360, 380, 520, "#6a1b9a"),
+    ("Internet / ISP (RFC 5737 test ranges)", -150, -510, 300, 110, "#757575"),
 ]
-NOTE = ("IPsec VTI tunnels: HQ-CLA 172.31.10.0/30, HQ-CLB 172.31.20.0/30 | "
-        "OSPF area 0 + area 10/20 summaries | Telemetry -> 192.168.100.10")
+NOTES = [
+    (-700, 340, "IPsec VTI tunnels: HQ-CLA 172.31.10.0/30, HQ-CLB 172.31.20.0/30 | OSPF area 0 | "
+                "NetFlow/syslog/SNMP -> AI-COLLECTOR 192.168.100.10"),
+    (-700, 362, "HQ-IDS: OPNsense Suricata sensor on HQ-TAP (copy of all HQ WAN traffic), "
+                "management on VLAN 99 192.168.99.5"),
+]
 
 
-# ---------------------------------------------------------------------------
-# REST helpers
 # ---------------------------------------------------------------------------
 class Api:
     def __init__(self, server, user=None, password=None):
@@ -127,303 +140,338 @@ class Api:
             token = base64.b64encode(f"{user}:{password or ''}".encode()).decode()
             self.auth = f"Basic {token}"
 
-    def call(self, method, path, body=None, raw=None):
-        data = None
-        headers = {}
+    def call(self, method, path, body=None, raw=None, ok_missing=False):
+        data, headers = None, {}
         if raw is not None:
-            data = raw.encode()
-            headers["Content-Type"] = "application/octet-stream"
+            data, headers["Content-Type"] = raw.encode(), "application/octet-stream"
         elif body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
+            data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
         if self.auth:
             headers["Authorization"] = self.auth
-        req = urllib.request.Request(self.base + path, data=data, method=method,
-                                     headers=headers)
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=120) as r:
                 text = r.read().decode() or "null"
                 try:
                     return json.loads(text)
                 except json.JSONDecodeError:
                     return text
         except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")
-            sys.exit(f"GNS3 API error {e.code} on {method} {path}: {detail}")
+            if ok_missing and e.code == 404:
+                return None
+            sys.exit(f"GNS3 API error {e.code} on {method} {path}: {e.read().decode(errors='replace')}")
         except urllib.error.URLError as e:
-            sys.exit(f"Cannot reach the GNS3 server at {self.base}: {e.reason}\n"
-                     "Is GNS3 running? Check the URL with --server.")
+            sys.exit(f"Cannot reach the GNS3 server at {self.base}: {e.reason}")
 
 
-def pick_templates(api, router_name, switch_name):
+def auto_auth():
+    candidates = [
+        pathlib.Path(os.environ.get("APPDATA", "")) / "GNS3" / "2.2" / "gns3_server.ini",
+        pathlib.Path.home() / ".config" / "GNS3" / "2.2" / "gns3_server.conf",
+    ]
+    for path in candidates:
+        if path.is_file():
+            cp = configparser.ConfigParser()
+            cp.read(path)
+            if cp.has_section("Server") and cp.getboolean("Server", "auth", fallback=False):
+                return cp.get("Server", "user", fallback="admin"), cp.get("Server", "password", fallback="")
+            return None, None
+    return None, None
+
+
+def pick_templates(api):
     templates = api.call("GET", "/templates")
 
-    def exact(name):
-        for t in templates:
-            if t["name"] == name:
-                return t
-        sys.exit(f'No template named "{name}". Run with --list-templates.')
-
-    def auto(test, label):
+    def find(test, label):
         hits = [t for t in templates if test(t)]
         if not hits:
-            sys.exit(f"Could not find a {label} template. Run with --list-templates "
-                     f"and pass its exact name.")
-        if len(hits) > 1:
-            print(f"  several {label} templates found, using \"{hits[0]['name']}\" "
-                  f"(others: {', '.join(t['name'] for t in hits[1:])})")
+            sys.exit(f"Could not find a {label} template. Run with --list-templates.")
         return hits[0]
 
-    def low(t):
-        return t["name"].lower().replace(" ", "")
-
-    def is_l2(t):
-        n = low(t)
-        return "iosvl2" in n or "vios_l2" in n or "viosl2" in n
-
-    def is_router(t):
-        n = low(t)
-        return ("iosv" in n or "vios" in n) and not is_l2(t)
-
-    router = exact(router_name) if router_name else auto(is_router, "Cisco IOSv router")
-    switch = exact(switch_name) if switch_name else auto(is_l2, "Cisco IOSvL2 switch")
-    vpcs = auto(lambda t: t.get("template_type") == "vpcs", "VPCS")
-    return {"router": router, "switch": switch, "vpcs": vpcs}
+    low = lambda t: t["name"].lower()
+    return {
+        "router": find(lambda t: "vyos" in low(t), "VyOS"),
+        "ids":    find(lambda t: "opnsense" in low(t), "OPNsense"),
+        "wap":    find(lambda t: "openwrt" in low(t) or "wap" in low(t), "OpenWrt"),
+        "switch": find(lambda t: t.get("template_type") == "ethernet_switch", "Ethernet switch"),
+        "hub":    find(lambda t: t.get("template_type") == "ethernet_hub", "Ethernet hub"),
+        "vpcs":   find(lambda t: t.get("template_type") == "vpcs", "VPCS"),
+    }
 
 
-def port_key(name):
-    """'Gi0/1', 'GigabitEthernet0/1' -> '0/1'; 'Ethernet0', 'e0' -> 'e0'."""
-    m = re.search(r"(\d+)/(\d+)$", name)
-    if m:
-        return f"{int(m.group(1))}/{int(m.group(2))}"
+def port_num(name):
     m = re.search(r"(\d+)$", name)
-    return f"e{m.group(1)}" if m else name.lower()
+    return int(m.group(1)) if m else 0
 
 
 def find_port(node, wanted):
-    key = port_key(wanted)
-    for p in node.get("ports", []):
-        for field in ("name", "short_name"):
-            if p.get(field) and port_key(p[field]) == key:
-                return p["adapter_number"], p["port_number"]
-    sys.exit(f"{node['name']} has no port matching {wanted}. "
-             f"Ports seen: {[p.get('name') for p in node.get('ports', [])]}\n"
-             "Raise the adapter count on that template (IOSv needs 4, IOSvL2 needs 8+).")
+    n = port_num(wanted)
+    ports = node.get("ports", [])
+    for p in ports:
+        if port_num(p.get("short_name") or p.get("name", "")) == n and \
+                (p["adapter_number"] == n or p["port_number"] == n):
+            return p["adapter_number"], p["port_number"]
+    sys.exit(f"{node['name']} has no port {wanted}. Ports: {[p.get('name') for p in ports]}")
 
 
 def svg_box(w, h, colour):
-    return (f'<svg width="{w}" height="{h}"><rect width="{w}" height="{h}" '
-            f'fill="{colour}" fill-opacity="0.06" stroke="{colour}" stroke-width="2" '
-            f'stroke-dasharray="8,4" rx="12" ry="12"/></svg>')
+    return (f'<svg width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="{colour}" '
+            f'fill-opacity="0.06" stroke="{colour}" stroke-width="2" stroke-dasharray="8,4" '
+            f'rx="12" ry="12"/></svg>')
 
 
 def svg_text(text, colour, size=14):
-    safe = text.replace("&", "&amp;").replace("<", "&lt;")
-    return (f'<svg width="{max(200, len(text) * 8)}" height="{size + 8}">'
-            f'<text font-family="Arial" font-size="{size}" font-weight="bold" '
-            f'fill="{colour}" x="0" y="{size}">{safe}</text></svg>')
+    safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (f'<svg width="{max(200, len(text) * 8)}" height="{size + 8}"><text font-family="Arial" '
+            f'font-size="{size}" font-weight="bold" fill="{colour}" x="0" y="{size}">{safe}</text></svg>')
 
 
 # ---------------------------------------------------------------------------
-# Console push (telnet without telnetlib, which newer Pythons removed)
+# Console automation
 # ---------------------------------------------------------------------------
-IAC = 255
-
-
 def strip_telnet(data):
-    """Drop telnet negotiation bytes (IAC sequences) from console output."""
-    out = bytearray()
-    i, n = 0, len(data)
+    out, i, n = bytearray(), 0, len(data)
     while i < n:
-        if data[i] != IAC:
-            out.append(data[i])
-            i += 1
-        elif i + 1 < n and data[i + 1] in (251, 252, 253, 254):   # WILL/WONT/DO/DONT x
+        if data[i] != 255:
+            out.append(data[i]); i += 1
+        elif i + 1 < n and data[i + 1] in (251, 252, 253, 254):
             i += 3
-        elif i + 1 < n and data[i + 1] == 250:                      # SB ... IAC SE
-            end = data.find(bytes([IAC, 240]), i + 2)
+        elif i + 1 < n and data[i + 1] == 250:
+            end = data.find(bytes([255, 240]), i + 2)
             i = n if end == -1 else end + 2
         else:
             i += 2
     return bytes(out)
 
 
-def read_some(sock, wait=0.3):
-    sock.settimeout(wait)
-    chunks = b""
-    try:
-        while True:
-            d = sock.recv(4096)
-            if not d:
-                break
-            chunks += d
-    except (socket.timeout, BlockingIOError):
-        pass
-    return strip_telnet(chunks)
+class Console:
+    def __init__(self, host, port, name):
+        self.name = name
+        self.sock = socket.create_connection((host, port), timeout=10)
+        self.buf = b""
+
+    def read(self, wait=0.5):
+        self.sock.settimeout(wait)
+        chunk = b""
+        try:
+            while True:
+                d = self.sock.recv(4096)
+                if not d:
+                    break
+                chunk += d
+        except (socket.timeout, BlockingIOError):
+            pass
+        chunk = strip_telnet(chunk)
+        self.buf += chunk
+        return chunk
+
+    def send(self, text):
+        self.sock.sendall(text.encode() + b"\r")
+
+    def wait_for(self, pattern, timeout, poke=None, poke_every=5):
+        rx = re.compile(pattern)
+        deadline, last = time.time() + timeout, 0
+        while time.time() < deadline:
+            self.read(1.0)
+            tail = self.buf[-800:].decode(errors="replace")
+            m = rx.search(tail)
+            if m:
+                return m
+            if poke is not None and time.time() - last > poke_every:
+                self.sock.sendall(poke)
+                last = time.time()
+        return None
+
+    def close(self):
+        self.sock.close()
 
 
-PROMPT = re.compile(rb"[\r\n][\w.\-]+[>#]$")
-
-
-def push_config(host, port, name, cfg_text, boot_timeout):
-    print(f"  {name}: connecting to console {host}:{port}")
-    sock = socket.create_connection((host, port), timeout=10)
-    buf = b""
-    deadline = time.time() + boot_timeout
-    last_cr = 0.0
-    while True:
-        if time.time() > deadline:
-            sock.close()
-            print(f"  {name}: no prompt after {boot_timeout}s - paste its config by hand")
+def vyos_login(con, boot_timeout):
+    m = con.wait_for(r"(login:\s*$|vyos@[\w\-]+:~\$\s*$|\$\s*$|#\s*$)", boot_timeout, poke=b"\r")
+    if not m:
+        return False
+    if "login" in m.group(0):
+        con.buf = b""
+        con.send("vyos")
+        if not con.wait_for(r"[Pp]assword:\s*$", 20):
             return False
-        buf += read_some(sock, 1.0)
-        tail = buf[-600:].rstrip(b" ")
-        if b"initial configuration dialog" in tail and tail.endswith(b":"):
-            sock.sendall(b"no\r")
-            buf = b""
-            continue
-        if b"terminate autoinstall" in tail and tail.endswith(b":"):
-            sock.sendall(b"yes\r")
-            buf = b""
-            continue
-        if PROMPT.search(buf[-200:].rstrip()):
-            break
-        if time.time() - last_cr > 5:
-            sock.sendall(b"\r")
-            last_cr = time.time()
+        con.buf = b""
+        con.send("vyos")
+        if not con.wait_for(r"\$\s*$", 30, poke=b"\r", poke_every=8):
+            return False
+    return True
 
-    print(f"  {name}: prompt found, sending {len(cfg_text.splitlines())} lines")
-    output = b""
-    for line in cfg_text.splitlines():
-        if line.strip().startswith("!") or not line.strip():
-            continue
-        sock.sendall(line.encode() + b"\r")
-        pause = 8.0 if "crypto key generate" in line else 0.15
-        if line.strip() == "write memory":
-            pause = 6.0
-        output += read_some(sock, pause)
-    output += read_some(sock, 2.0)
-    sock.close()
-    errors = [l for l in output.decode(errors="replace").splitlines()
-              if l.strip().startswith("% ") and ("Invalid" in l or "Incomplete" in l
-                                                 or "Ambiguous" in l)]
+
+def vyos_command(con, command, timeout=30):
+    con.buf = b""
+    con.send(command)
+    con.wait_for(r"(\$|#)\s*$", timeout)
+    return con.buf.decode(errors="replace")
+
+
+def push_vyos(host, port, name, lines, boot_timeout):
+    print(f"  {name}: waiting for VyOS console on {host}:{port}")
+    con = Console(host, port, name)
+    if not vyos_login(con, boot_timeout):
+        print(f"  {name}: no login prompt within {boot_timeout}s")
+        con.close(); return False
+    vyos_command(con, "configure")
+    errors = []
+    for line in lines:
+        out = vyos_command(con, line, 20)
+        if re.search(r"(Invalid command|is not valid|Configuration path: .* is not valid|Set failed|Error)", out):
+            errors.append(line)
+    print(f"  {name}: {len(lines)} set commands sent, committing")
+    out = vyos_command(con, "commit", 240)
+    commit_ok = not re.search(r"(Commit failed|failed|Error)", out)
+    vyos_command(con, "save", 60)
+    vyos_command(con, "exit discard" if not commit_ok else "exit", 20)
+    con.close()
     if errors:
-        print(f"  {name}: finished with {len(errors)} IOS error line(s):")
-        for e in errors[:10]:
-            print(f"      {e.strip()}")
-    else:
-        print(f"  {name}: configured and saved")
-    return not errors
+        print(f"  {name}: {len(errors)} command(s) rejected, e.g. {errors[:3]}")
+    print(f"  {name}: commit {'OK' if commit_ok else 'FAILED - check the console'}")
+    if not commit_ok:
+        print("      " + "\n      ".join(out.strip().splitlines()[-12:]))
+    return commit_ok and not errors
+
+
+def probe_vyos(host, port, name, boot_timeout):
+    con = Console(host, port, name)
+    if not vyos_login(con, boot_timeout):
+        print(f"  {name}: no login prompt"); return
+    out = vyos_command(con, "show version | head -n 6", 20)
+    print(out)
+    con.close()
+
+
+def load_vyos_lines(name):
+    path = CONFIGS / f"{name}.vyos"
+    if not path.exists():
+        return None
+    return [l.strip() for l in path.read_text().splitlines()
+            if l.strip() and not l.strip().startswith("#")]
 
 
 # ---------------------------------------------------------------------------
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--server", default="http://127.0.0.1:3080")
     p.add_argument("--user")
     p.add_argument("--password")
+    p.add_argument("--auto-auth", action="store_true")
     p.add_argument("--name", default="Pruhart-Health-AI-Network")
-    p.add_argument("--router-template")
-    p.add_argument("--switch-template")
+    p.add_argument("--project", help="use this existing project instead of creating one")
     p.add_argument("--list-templates", action="store_true")
-    p.add_argument("--push-configs", action="store_true",
-                   help="start all nodes and paste configs/ into each Cisco console")
-    p.add_argument("--boot-timeout", type=int, default=900,
-                   help="seconds to wait for each Cisco console prompt (default 900)")
+    p.add_argument("--start", action="store_true")
+    p.add_argument("--push-configs", action="store_true")
+    p.add_argument("--probe", action="store_true", help="print 'show version' from ISP and exit")
+    p.add_argument("--only", help="comma-separated node names to configure")
+    p.add_argument("--boot-timeout", type=int, default=600)
     a = p.parse_args()
 
-    api = Api(a.server, a.user, a.password)
-    version = api.call("GET", "/version")
-    print(f"Connected to GNS3 server {version.get('version', '?')} at {a.server}")
+    user, password = a.user, a.password
+    if a.auto_auth and not user:
+        user, password = auto_auth()
+    api = Api(a.server, user, password)
+    print(f"Connected to GNS3 server {api.call('GET', '/version').get('version', '?')} at {a.server}")
 
     if a.list_templates:
         for t in api.call("GET", "/templates"):
             print(f"  {t['template_type']:<16} {t['name']}")
         return
 
-    missing = [n for n, (k, _, _) in NODES.items()
-               if k != "vpcs" and not (CONFIGS / f"{n}.txt").exists()]
-    if missing:
-        sys.exit(f"Missing config files in configs/: {missing}. "
-                 "Run python3 scripts/new_clinic.py --all first.")
+    server_host = re.sub(r"^https?://", "", a.server).split(":")[0].split("/")[0]
 
-    tpl = pick_templates(api, a.router_template, a.switch_template)
-    print(f"Router template: {tpl['router']['name']}")
-    print(f"Switch template: {tpl['switch']['name']}")
-    print(f"Host template:   {tpl['vpcs']['name']}")
+    if a.project:
+        proj = next((x for x in api.call("GET", "/projects") if x["name"] == a.project), None)
+        if not proj:
+            sys.exit(f'No project named "{a.project}"')
+        pid = proj["project_id"]
+        api.call("POST", f"/projects/{pid}/open", {})
+        nodes = {n["name"]: n for n in api.call("GET", f"/projects/{pid}/nodes")}
+    else:
+        tpl = pick_templates(api)
+        for k, t in tpl.items():
+            print(f"  {k:<7} template: {t['name']}")
+        if any(x["name"] == a.name for x in api.call("GET", "/projects")):
+            sys.exit(f'Project "{a.name}" already exists. Delete it in GNS3 or pass --name.')
+        pid = api.call("POST", "/projects", {"name": a.name})["project_id"]
+        print(f"Created project {a.name}")
 
-    for existing in api.call("GET", "/projects"):
-        if existing["name"] == a.name:
-            sys.exit(f'A project named "{a.name}" already exists. Delete it in GNS3 '
-                     f'or pass --name with a new name.')
-    project = api.call("POST", "/projects", {"name": a.name})
-    pid = project["project_id"]
-    print(f"Created project {a.name} ({pid})")
+        nodes = {}
+        for name, (kind, x, y) in NODES.items():
+            t = tpl[kind]
+            node = api.call("POST", f"/projects/{pid}/templates/{t['template_id']}",
+                            {"x": x, "y": y, "compute_id": t.get("compute_id") or "local"})
+            update = {"name": name}
+            if kind == "switch":
+                update["properties"] = {"ports_mapping": [
+                    {"name": f"Ethernet{n}", "port_number": n, "type": typ,
+                     "vlan": vlan, "ethertype": "0x8100" if typ == "dot1q" else ""}
+                    for n, (typ, vlan) in sorted(SWITCH_PORTS[name].items())]}
+            if kind == "router" and t.get("template_type") == "qemu":
+                update["properties"] = {"adapters": max(3, t.get("adapters") or 0)}
+            if kind == "ids" and t.get("template_type") == "qemu":
+                update["properties"] = {"adapters": max(2, t.get("adapters") or 0)}
+            node = api.call("PUT", f"/projects/{pid}/nodes/{node['node_id']}", update)
+            nodes[name] = node
+            print(f"  node  {name:<13} {kind}")
 
-    nodes = {}
-    for name, (kind, x, y) in NODES.items():
-        node = api.call("POST", f"/projects/{pid}/templates/{tpl[kind]['template_id']}",
-                        {"x": x, "y": y, "compute_id": tpl[kind].get("compute_id") or "local"})
-        node = api.call("PUT", f"/projects/{pid}/nodes/{node['node_id']}", {"name": name})
-        nodes[name] = node
-        print(f"  node  {name:<13} ({kind})")
+        for an, ap, bn, bp in LINKS:
+            aa, apn = find_port(nodes[an], ap)
+            ba, bpn = find_port(nodes[bn], bp)
+            api.call("POST", f"/projects/{pid}/links", {"nodes": [
+                {"node_id": nodes[an]["node_id"], "adapter_number": aa, "port_number": apn,
+                 "label": {"text": ap}},
+                {"node_id": nodes[bn]["node_id"], "adapter_number": ba, "port_number": bpn,
+                 "label": {"text": bp}}]})
+            print(f"  link  {an} {ap} <-> {bn} {bp}")
 
-    for a_name, a_port, b_name, b_port in LINKS:
-        a_ad, a_pt = find_port(nodes[a_name], a_port)
-        b_ad, b_pt = find_port(nodes[b_name], b_port)
-        api.call("POST", f"/projects/{pid}/links", {"nodes": [
-            {"node_id": nodes[a_name]["node_id"], "adapter_number": a_ad,
-             "port_number": a_pt, "label": {"text": a_port}},
-            {"node_id": nodes[b_name]["node_id"], "adapter_number": b_ad,
-             "port_number": b_pt, "label": {"text": b_port}},
-        ]})
-        print(f"  link  {a_name} {a_port} <-> {b_name} {b_port}")
+        for name, ip in VPCS_IP.items():
+            api.call("POST", f"/projects/{pid}/nodes/{nodes[name]['node_id']}/files/startup.vpc",
+                     raw=f"set pcname {name}\nip {ip}\n")
+        for label, x, y, w, h, colour in SITES:
+            api.call("POST", f"/projects/{pid}/drawings", {"x": x, "y": y, "z": 0, "svg": svg_box(w, h, colour)})
+            api.call("POST", f"/projects/{pid}/drawings", {"x": x + 10, "y": y + 8, "z": 1, "svg": svg_text(label, colour)})
+        for x, y, text in NOTES:
+            api.call("POST", f"/projects/{pid}/drawings", {"x": x, "y": y, "z": 1, "svg": svg_text(text, "#424242", 12)})
+        print("  VPCS addresses and site drawings added")
 
-    for name, ip in VPCS_IP.items():
-        script = f"set pcname {name}\nip {ip}\n"
-        api.call("POST", f"/projects/{pid}/nodes/{nodes[name]['node_id']}/files/startup.vpc",
-                 raw=script)
-    print(f"  wrote VPCS startup scripts for {len(VPCS_IP)} hosts")
-
-    for label, x, y, w, h, colour in SITES:
-        api.call("POST", f"/projects/{pid}/drawings",
-                 {"x": x, "y": y, "z": 0, "svg": svg_box(w, h, colour)})
-        api.call("POST", f"/projects/{pid}/drawings",
-                 {"x": x + 10, "y": y + 8, "z": 1, "svg": svg_text(label, colour)})
-    api.call("POST", f"/projects/{pid}/drawings",
-             {"x": -640, "y": 340, "z": 1, "svg": svg_text(NOTE, "#424242", 12)})
-    print("  drew site boxes and labels")
-
-    if not a.push_configs:
-        print("\nTopology built. Open it in GNS3, start the nodes, and paste each file "
-              "from configs/ into its console\n(or rerun with --push-configs on a new "
-              "project name to do that automatically).")
+    if not (a.start or a.push_configs or a.probe):
+        print("\nTopology built. Open it in GNS3 (File > Open project if it isn't shown).")
         return
 
-    print("\nStarting all nodes (IOSvL2 can take several minutes to boot)...")
+    print("Starting all nodes...")
     api.call("POST", f"/projects/{pid}/nodes/start")
-    server_host = re.sub(r"^https?://", "", a.server).split(":")[0].split("/")[0]
-    results = {}
-    for name, (kind, _, _) in NODES.items():
-        if kind == "vpcs":
-            continue
-        node = api.call("GET", f"/projects/{pid}/nodes/{nodes[name]['node_id']}")
-        host = node.get("console_host") or server_host
-        if host in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0"):
-            host = server_host
-        cfg = (CONFIGS / f"{name}.txt").read_text()
-        try:
-            results[name] = push_config(host, node["console"], name, cfg, a.boot_timeout)
-        except OSError as e:
-            print(f"  {name}: console error ({e}) - paste its config by hand")
-            results[name] = False
 
+    def console_of(name):
+        n = api.call("GET", f"/projects/{pid}/nodes/{nodes[name]['node_id']}")
+        host = n.get("console_host") or server_host
+        if host in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0", ""):
+            host = server_host
+        return host, n["console"]
+
+    if a.probe:
+        probe_vyos(*console_of("ISP"), "ISP", a.boot_timeout)
+        return
+    if not a.push_configs:
+        print("Nodes started.")
+        return
+
+    wanted = [n for n, (k, _, _) in NODES.items() if k == "router"]
+    if a.only:
+        wanted = [n.strip() for n in a.only.split(",")]
+    results = {}
+    for name in wanted:
+        lines = load_vyos_lines(name)
+        if lines is None:
+            print(f"  {name}: no configs/{name}.vyos, skipped"); continue
+        try:
+            results[name] = push_vyos(*console_of(name), name, lines, a.boot_timeout)
+        except OSError as e:
+            print(f"  {name}: console error {e}"); results[name] = False
     bad = [n for n, ok in results.items() if not ok]
-    print("\nDone.", "All Cisco nodes configured." if not bad else
-          f"Check these by hand: {', '.join(bad)}")
-    print("Next: run the checks in docs/BUILD-GUIDE.md section 3.4, then "
-          "File > Export portable project.")
+    print("\nDone." + (" All routers configured." if not bad else f" Check: {', '.join(bad)}"))
 
 
 if __name__ == "__main__":
